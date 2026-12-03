@@ -19,8 +19,8 @@ a MediaTek MT6582 quad-core Cortex-A7 smartphone.
 | RAM | 1 GB (960 MB + 18 MB banks) |
 | Display | 720×1280 IPS LCD, 16bpp RGB565 framebuffer, MIPI-DSI |
 | Touch | Goodix GT9157 (I2C0 @ 0x5D, INT=GPIO5, RST=GPIO8, AVDD/VDDIO=MT6323 VGP1 @ 2.8 V) |
-| Storage | 4 GB eMMC + microSD |
-| WiFi/BT | MediaTek MT6628 combo chip |
+| Storage | 4 GB eMMC + microSD (MSDC1, no card-detect line) |
+| WiFi/BT/FM/GPS | On-die MT6582 CONSYS (WiFi, BT, GPS) + MT6627 FM core, behind WMT/STP |
 | Modem | MediaTek MT6260 (WCDMA/GSM) |
 | Kernel | Mainline Linux 7.2.2 (custom) |
 
@@ -41,25 +41,51 @@ a MediaTek MT6582 quad-core Cortex-A7 smartphone.
 | Display | ✅ Works | simplefb/simpledrm on LK's pipeline; leftover LK OVL layer disabled at boot (blank-screen fix) |
 | GPU (lima) | ✅ Works | Mali-400 MP2 renders Phosh; Mali IRQs fixed to SPI 170–175 (were off by 4) |
 | Buttons | ✅ Works | Vol up/down (SoC keypad), Power (MT6323, polled), nav Back/Home/Menu (touch keys) |
-| Battery / charging | ❌ No | battery dead + no charger driver (needs PMIC IRQ) — runs on external clip power, see **Power & battery** |
+| Charger (power path) | ✅ Works | MT6323 charger kept on by a built-in driver (bootloader's 4 s charger watchdog was expiring); 650 mA; no battery gauge yet — see **Power & battery** |
 | USB networking + internet | ✅ Works | gadget 172.16.42.1, **persistent host-side NAT** (udev rule) |
 | Clock | ⚠️ NTP only | no HW RTC: boots at 1970 until NTP syncs; `rtc-mt6397` blocked on PMIC IRQ |
 | Remote control | ⚠️ Removed | KRDP went with Plasma; no longer needed now that touch works |
-| WiFi/BT | ❌ Not started | MT6627N/MT6628 WMT driver needed |
+| Bluetooth | ✅ Works | on-die CONSYS: `mtk_consys` (WMT/STP over BTIF) + HCI bridge → `hci0` with BlueZ; scans/pairs over the air — wifi_implement.md §13 |
+| WiFi | ✅ Works | vendor `mt_wifi` ported to 7.2 (`wlan_mt6582`, cfg80211) → `wlan0`; WPA2 connect, ~14.5 Mbit/s (PIO) — wifi_implement.md §13 |
 | Touchscreen | ✅ Works | GT9157 via goodix (polling mode); fixes: MT6582 I2C no-WRRD/FIFO, GPIO5 bias-disable, shipped config — engineering.md §40 |
 | HW video decode/encode | ❌ Not possible yet | vendor codec stack is Android-only (`RE/system_hals/vcodec/`) — engineering.md §41.7 |
 | Cellular | ❌ Not started | CCCI + ModemManager |
-| Audio | ❌ Not started | ALSA + modem speech |
-| Camera | ❌ Not started | OV5648 + ISP pipeline |
+| Built-in speaker / earpiece / mic | 🔧 Reverse-engineering | no mainline MT6582 AFE or MT6323 codec driver. Decoded from the stock HAL: MT6323 speaker power-up and the **external amp on GPIO43** (35 ms settle); AFE/sine-generator values still to decode — `RE/audio/speaker_path.md`, engineering.md §43.5 |
+| Audio (ALSA) | ❌ Not started | no sound card yet (see speaker row); Bluetooth A2DP works through PulseAudio |
+| FM radio | ⚠️ Tuner works, no audio | `mtk_consys_fm` → `/dev/radio0` (V4L2): tune, volume/mute, seek; found 90.0/106.0 MHz. Audio leaves as I2S into the AFE, so nothing is heard until the audio driver exists. Earphones = antenna. No FM app in the repos — engineering.md §43.4 |
+| Torch (camera LED) | ✅ Works (r17) | GPIO12 = torch (verified lit), `gpio-leds` "white:flash"; GPIO15 (full flash) deliberately not exposed — engineering.md §43.3 |
+| Vibrator | ⚠️ Driver only | `regulator-haptic` on the MT6323 VIBR LDO (2.8 V); the rail switches on with no over-current, but this unit's motor does not move — engineering.md §43.1 |
+| microSD | ❌ Disabled | MSDC1 probes but a good card never answers (pins, pads, power, clocks match stock); polling flooded dmesg, so the node is disabled in r17 — engineering.md §43.2 |
+| Camera | ❌ Not started | OV8858/S5K4H5YX rear, GC2235/HI258 front (stock kernel); power table decoded (`RE/camera/`), but no mainline MT6582 SENINF/ISP driver |
+
+**Hardware specs:** `hal_hw_specs/*_oss_spec.md` were AI-generated, largely from the H30-T00
+sister-board source. They have been checked against this phone's own stock kernel
+(disassembled with r2, `tools/stock-kernel-dis.sh`) and corrected; the list of corrections
+and their evidence is `hal_hw_specs/holly_stock_verification.md`. SoC-level facts (register
+bases, IRQs) from the sister board hold; board-level facts (GPIOs, sensors, amps) do not.
 
 ## Power & battery (read this before you plug anything in)
 
-This unit's **battery is dead and the phone does not charge**:
+This unit's **battery is dead / not detected**, so the phone runs from USB through the PMIC charger:
 
-- **No charging under pmOS.** Charging, battery monitoring and the hardware RTC all need the
-  MT6323 PMIC interrupt, which is still **not wired** in the device tree (an earlier attempt
-  caused an eMMC panic — see `chipfix.md` golden rules). Linux therefore never starts the
-  charger. Only stock Android/LK's charging screen can charge, and this battery may be beyond it.
+- **The charger must be kept alive (fixed, built in).** LK starts the MT6323 linear charger
+  with its **4 s charger watchdog** (`CHRWDT`) armed; Android's battery driver kicked it,
+  mainline had nothing, so ~4 s into Linux the charger switched itself off (`CHR_EN=0`,
+  `RGS_CHRWDT_OUT=1`) and the phone ran on a trickle. Every load peak (boot, PIN unlock,
+  home screen, WiFi PA) then browned it out: **the "random" `boot_reason=1` reboot loops**.
+  `drivers/misc/mediatek-holly/charger/mt6323_charger.c` (`CONFIG_HOLLY_MT6323_CHARGER=y`)
+  replays the vendor charger init/enable and kicks the watchdog every 2 s from early boot.
+- **Charge current.** `CONFIG_HOLLY_MT6323_CHARGER_CURRENT` (450/550/650 mA, vendor values
+  only; this config uses 650 mA = Huawei's `CHARGING_HOST_CHARGER_CURRENT`). With no battery
+  the whole phone lives on this current. CV stays at LK's 4.1875 V, over-voltage cut at 4.3 V.
+  MTK LK replaces the kernel command line, so a boot parameter cannot change it.
+- **No battery → 2 cores (automatic).** Even at 650 mA, four busy cores on the Phosh home screen
+  draw more than a PC USB port can deliver through the charger. When the charger driver reports
+  no battery (`/sys/module/mt6323_charger/parameters/battery_present` = `N`),
+  `/etc/local.d/huawei-holly-2cores.start` pins every process to CPU 0-1 (this SoC cannot
+  hotplug cores). With a working battery it does nothing.
+- **Still missing:** battery gauge/percentage, off-mode charging screen and the HW RTC, which
+  need the MT6323 interrupt (not wired: an earlier attempt caused an eMMC panic, `chipfix.md`).
 - **External power via clips.** The phone runs from a bench supply clipped to the battery
   terminals. Use **3.8–4.0 V, never above 4.2 V**, current-limited to ~1.5–2 A, and double-check
   polarity — reversed or shorted clips can kill the board. Don't power a swollen battery.
@@ -69,13 +95,21 @@ This unit's **battery is dead and the phone does not charge**:
   can also be powered from USB alone, so a single clip still boots it.
 - **Brown-outs under load.** Heavy CPU/eMMC work (e.g. `apk` installs) draws more current; if
   the supply sags the USB link can drop. Prefer a stiff supply; don't reboot during installs.
+- **Random reboot loops (several resets, then it settles).** These are power loss, not a
+  software crash. Every one we checked came up with `boot_reason=1` (cold power-on from USB),
+  not 3/4 (watchdog); the watchdog status registers read 0, and no kernel oops was ever
+  logged. The crashed boots left no logs at all, and every logged boot ended with a clean
+  shutdown. The peaks are boot, the PIN unlock (Phosh and the GPU spin up together) and app
+  launches. Root cause found later: the charger watchdog (first bullet). With the charger
+  driver, a PC USB port works; a working battery or a 3.8–4.0 V / 2 A supply on the battery
+  terminals is still the most robust setup.
 
 ### Restarting and fastboot (no buttons needed)
 
 | Want | Command | Notes |
 |---|---|---|
 | Restart | `sudo reboot` | used to **power the phone off**: mainline `mtk_wdt` didn't set the vendor `AUTO_RESTART` ("bypass power key") bit, so after the reset the boot ROM waited for a power-key press. Fixed in `mtk_wdt.c` (`mt6582_data`). |
-| Fastboot | `sudo reboot-bootloader` | BusyBox `reboot bootloader` **drops the argument**; this helper (`tools/device/reboot-bootloader`) calls `reboot(2)` with `"bootloader"`, the mt6323 reboot-mode driver sets the RTC fastboot flag and LK enters fastboot. Leave with `fastboot reboot`. |
+| Fastboot | `sudo reboot-bootloader` | BusyBox `reboot bootloader` **drops the argument**; this helper (`/usr/bin/reboot-bootloader`, from the device package) calls `reboot(2)` with `"bootloader"`, the mt6323 reboot-mode driver sets the RTC fastboot flag and LK enters fastboot. Leave with `fastboot reboot`. |
 | Flash boot without fastboot | `dd` from pmOS | see **Flashing from a running pmOS** below |
 
 The RTC fastboot flag lives in the PMIC; cutting the clip power wipes it, so keep power steady
@@ -86,10 +120,11 @@ across `reboot-bootloader`.
 - The power key is the MT6323 PWRKEY. With no PMIC interrupt, `mtk-pmic-keys` now **polls** it
   every 50 ms (kernel fallback when `pmic->irq == 0`).
 - Phosh blanks the screen on the power key but **never unblanks** on this simpledrm display.
-  `power-wake` (`tools/device/power-wake` + OpenRC `power-wake.initd`, enabled at boot) watches
+  `power-wake` (`/usr/bin/power-wake` + OpenRC service, both from the device package, enabled at install) watches
   the key and wakes the screen over `org.gnome.Mutter.DisplayConfig PowerSaveMode = 0` when it
   is pressed while the screen is off.
-- Screen idle blanking and auto-lock are disabled (`tools/device/phosh-holly-settings.sh`).
+- Screen idle blanking and auto-lock are disabled by the device package's GSettings override
+  (`/usr/share/glib-2.0/schemas/90_huawei-holly.gschema.override`).
 - **Lock screen says the PIN is wrong:** with no RTC the clock starts at 1970, so the
   password's "last changed" date looks like the future and `unix_chkpwd` refuses it. Fixed
   once with `chage -d -1 user`; NTP corrects the clock when the phone is online.
@@ -102,9 +137,13 @@ across `reboot-bootloader`.
 | Volume up | SoC keypad row 0 / col 0 | `KEY_VOLUMEUP` | volume (no audio driver yet) |
 | Volume down | SoC keypad **col 1** (vendor table says col 2 — wrong for Holly); worn switch → press firmly, 64 ms debounce | `KEY_VOLUMEDOWN` | volume |
 | Power | MT6323 PWRKEY (polled) | `KEY_POWER` | screen off / on (`power-wake`) |
-| Nav left | GT9157 touch-key bit 2 | `KEY_BACK` | back in GTK/libadwaita apps |
-| Nav middle | GT9157 touch-key bit 1 | `KEY_LEFTMETA` (Super) | Phosh overview |
-| Nav right | GT9157 touch-key bit 0 | `KEY_MENU` | Phosh app grid (`toggle-application-view`) |
+| Nav left | GT9157 touch-key bit 0 | `KEY_BACK` (udev remap) | back one page in GTK/libadwaita apps |
+| Nav middle | GT9157 touch-key bit 1 | `KEY_F13` (udev remap) | closes the focused app (`nav-home` service, `wlrctl`) |
+| Nav right | GT9157 touch-key bit 2 | `KEY_LEFTMETA` (Super) | Phosh overview of open apps |
+
+Nav-key notes: an old `/etc/udev/rules.d/99-touchscreen.rules` forced `ID_INPUT_KEY=0`, so libinput
+dropped the keys; the device package's `90-huawei-holly-touchkeys.rules` fixes that and remaps the bits (left/right were
+swapped in the DTS `linux,keycodes`). Needs `wlrctl` installed for Home.
 
 ### Flashing from a running pmOS
 
@@ -118,6 +157,63 @@ sshpass -p 12345678 scp out/artifacts/boot-holly-pmos.img user@172.16.42.1:/tmp/
 ```
 BOOTIMG is at eMMC offset `0x1D80000`, 16 MiB. Compare the readback md5 with the host file
 before rebooting. Back up the old partition first.
+
+## Device package (`device-huawei-holly`) — rootfs fixes, built in
+
+Everything the phone needs outside the kernel ships in the pmOS device package
+`aports/device/testing/device-huawei-holly/`, so any build of this port gets it automatically:
+
+| File (in the package) | Installed as | Purpose |
+|---|---|---|
+| `power-wake` + `power-wake.initd` | `/usr/bin/power-wake`, OpenRC `power-wake` | Power key wakes the blanked screen (Phosh only blanks); D-Bus `PowerSaveMode = 0` on the running session |
+| `nav-home` + `nav-home.initd` | `/usr/bin/nav-home`, OpenRC `nav-home` | Home touch key (F13) closes the focused app with `wlrctl` |
+| `reboot-bootloader` | `/usr/bin/reboot-bootloader` | `reboot(2)` with `"bootloader"` → LK fastboot (BusyBox `reboot` drops the argument) |
+| `90-huawei-holly-touchkeys.rules` | `/usr/lib/udev/rules.d/` | Tags the GT9157 as having keys (libinput) and remaps nav keys: left Back, middle F13, right Super |
+| `90_huawei-holly.gschema.override` | `/usr/share/glib-2.0/schemas/` | Phosh defaults: no idle blank, no auto-lock, Super = overview, gsd-power never suspends (no resume support) |
+| `huawei-holly-consys.conf` | `/etc/modules-load.d/` | Loads `mtk_consys` (WMT/STP + Bluetooth `hci0`), `mtk_consys_fm` (`/dev/radio0`) and `wlan_mt6582` (`wlan0`) at boot |
+| `huawei-holly-bt-addr` + `90-huawei-holly-bt-addr.rules` | `/usr/libexec/`, `/usr/lib/udev/rules.d/` | hci0 has no eFUSE address: sets a stable one derived from the eMMC CID when hci0 appears |
+| `huawei-holly-seat.initd` | OpenRC `huawei-holly-seat` | Holds greetd back until elogind has published `seat0` (otherwise some boots end at a spinner: phoc gets no logind seat) |
+| `huawei-holly-greeter-sync` | `/usr/libexec/` (run by `huawei-holly-seat`) | Boot lock screen uses the user's display scale and wallpaper/style, and the greeter never starts PulseAudio (it would keep the Bluetooth earbuds) — engineering.md §42 |
+| `huawei-holly-2cores.start` | `/etc/local.d/` | No battery detected → pin all processes to CPU 0-1 so USB power alone does not brown out (see **Power & battery**) |
+| `device-huawei-holly.post-install` / `.post-upgrade` | — | enables `power-wake`, `nav-home`, `bluetooth`, `local`, `huawei-holly-seat` (upgrades only run `post-upgrade`) |
+
+Runtime dependencies are pulled in by the package: `python3`, `wlrctl`, `glib` (`gdbus`),
+`bluez-btmgmt`, `util-linux-misc` (`taskset`).
+
+**WiFi/BT/FM also need, once per phone** (proprietary or per-device, so not in the package):
+```bash
+# firmware: from the stock ROM's system.img, verified by SHA-256 (incl. the FM patch/coeff)
+wifi/extract-consys-firmware.sh <stock>/Firmware/system.img fw/
+scp -r fw/* user@172.16.42.1:/tmp/ && ssh user@172.16.42.1 'sudo cp /tmp/mt6572_82_patch_e1_*_hdr.bin /tmp/WMT_SOC.cfg /tmp/WIFI_RAM_CODE_MT6582 /lib/firmware/ && sudo mkdir -p /lib/firmware/mt6627 && sudo cp /tmp/mt6627/*.bin /lib/firmware/mt6627/'
+# WiFi NVRAM (MAC + RF calibration, 512 bytes; Android kept it in /data/nvram/APCFG/APRDEB/)
+ssh user@172.16.42.1 'sudo mkdir -p /var/lib/mt6582-wifi'   # then copy WIFI and WIFI_CUSTOM there
+```
+`deviceinfo` also enables GPU acceleration (`deviceinfo_gpu_accel="true"`, `deviceinfo_mesa_driver="lima"`).
+
+**Build it** (syncs `./aports` into pmbootstrap's pmaports, then builds the package):
+```bash
+source pm-venv/bin/activate
+python3 build_pmos.py --device-pkg --force
+```
+A fresh `pmbootstrap install` for `huawei-holly` then includes all of the above.
+
+**Boot loop after installing a UI (Phosh) — real cause (solved).** `bluetoothd` made the
+`bluetooth` module oops (`skb_under_panic`) and the watchdog reset the phone in a loop. The
+earlier fix blocked the module (`huawei-holly-no-bt.conf`, now removed). The real cause: the
+rootfs `/lib/modules` still came from the **first** kernel package (`linux-huawei-holly-7.2.2-r0`)
+while the boot partition ran a later build, and `struct hci_dev` differed by 8 bytes between
+them. **Whenever you flash a new boot image, install the matching `linux-huawei-holly` apk on
+the rootfs too** (its modules); never mix them.
+
+**Install on a phone that is already running** (no reflash):
+```bash
+scp ~/.local/var/pmbootstrap/packages/v26.06/armv7/device-huawei-holly-0.1-r5.apk user@172.16.42.1:/tmp/
+ssh user@172.16.42.1 'sudo apk add --allow-untrusted /tmp/device-huawei-holly-0.1-r5.apk && sudo reboot'
+```
+Earlier hand-installed copies (`/usr/local/bin/power-wake`, `/usr/local/bin/nav-home`,
+`/usr/local/bin/reboot-bootloader`, `/etc/udev/rules.d/99-touchscreen.rules`) can be deleted afterwards.
+If `/etc/init.d/power-wake` or `nav-home` already existed, apk keeps them and writes
+`*.apk-new` next to them — move those into place (`mv /etc/init.d/power-wake.apk-new /etc/init.d/power-wake`).
 
 ## What Works
 
@@ -181,9 +277,9 @@ Inside the shell, write a rootfs to the physical eMMC (proven method):
 setsid sh -c 'nc -l -p 9999 > /dev/mmcblk0p5' </dev/null >/dev/null 2>&1 &
 ```
 ```bash
-# host side: stream the rootfs (697 MB over USB net, ~3.5 MB/s, ~197 s)
-nc 172.16.42.1 9999 < out/artifacts/huawei-holly-root.img
-```
+# host side: stream the rootfs (697 MB over USB net, ~3.5 MB/s, ~197
+
+
 ```sh
 # phone side: verify on-device (reads physical device)
 #   dd if=/dev/mmcblk0p5 bs=1 skip=$((0x438)) count=2 | xxd   # expect: 53 ef
@@ -249,6 +345,7 @@ python3 build_pmos.py --flash         # build + pack + fastboot flash boot
 python3 build_pmos.py --no-build      # skip kernel rebuild (reuse newest apk)
 PMOS_TRIM_INITRAMFS=1 python3 build_pmos.py   # OPT-IN trim to fit 16 MiB boot
 python3 build_pmos.py --out my.img    # custom output path
+python3 build_pmos.py --device-pkg    # build only device-huawei-holly (rootfs fixes)
 ```
 
 Prerequisites: the repo venv (`pm-venv`, editable pmbootstrap install — refresh
@@ -382,11 +479,10 @@ MT6628                   WiFi + BT + GPS combo chip
 │   │   └── .config                        # Kernel configuration
 │   └── artifacts/
 │       └── boot-holly-pmos.img            # Final boot image
+├── aports/device/testing/
+│   ├── linux-huawei-holly/     # kernel package (config fragment)
+│   └── device-huawei-holly/    # device package — rootfs fixes, see "Device package" above
 ├── tools/
-│   ├── device/                 # Files installed on the phone's rootfs (not in the image):
-│   │   ├── power-wake          #   wake the screen on power key (+ power-wake.initd service)
-│   │   ├── reboot-bootloader   #   reboot(2) "bootloader" → LK fastboot
-│   │   └── phosh-holly-settings.sh  # idle/lock off, nav-key bindings
 │   ├── fbpan.c                 # FBIOPAN_DISPLAY utility
 │   └── initramfs/
 │       ├── init.c              # Initramfs init (BusyBox shell supervisor, USB+LCD consoles)
@@ -420,6 +516,31 @@ MT6628                   WiFi + BT + GPS combo chip
 ```
 
 ## Known Issues
+
+### Boot lock screen has a different scale and wallpaper than after login (fixed)
+The lock screen at boot is the **greeter** (phrog), which runs as the `greetd` user with its
+own settings. Locking the phone later shows Phosh's own lock screen inside your session, which
+is why that one looked right. `huawei-holly-greeter-sync` copies your display scale
+(`~/.local/state/phoc/outputs.gvdb`) and your wallpaper/dark style to the greeter on every
+boot. Details: engineering.md §42.1.
+
+### Bluetooth earbuds connect but there is no sound (fixed)
+The greeter started its own PulseAudio, which stayed alive after login and took the earbuds'
+A2DP endpoints, so your session had no Bluetooth output (only `auto_null`). The greeter no
+longer starts PulseAudio. To recover by hand on an older install:
+```sh
+sudo pkill -u greetd pulseaudio; pulseaudio -k     # yours respawns
+bluetoothctl disconnect <MAC>; bluetoothctl connect <MAC>
+pactl list short sinks                              # bluez_sink.<MAC>.a2dp_sink
+```
+Details: engineering.md §42.2.
+
+### After a power cut: check for emptied files
+Power cuts on this USB-only setup can leave recently written files at 0 bytes (that is what
+broke the Settings Bluetooth panel: all GNOME settings-daemon autostart files were empty). On
+the phone, run `sudo sh tools/find-emptied-files.sh`, then `apk fix <package>` for anything it
+lists (in `/etc`, move the `.apk-new` it writes over the empty file).
+
 
 ### Touchscreen — see engineering.md §40 (the "hardware fault" below was an I2C driver bug; kept for history)
 Stock runs the Goodix "GT910/guitar" GT9xx driver (vendor kernel 3.4) with a
@@ -618,3 +739,5 @@ Recommended additions (fix boot errors, not yet in config):
 ## License
 
 Kernel source is licensed under GPL-2.0. See individual file headers for details.
+
+
